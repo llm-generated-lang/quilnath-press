@@ -1,0 +1,122 @@
+# quilnath-press: a lossless (de)compressor for project files.
+#
+# Usage:
+#   quilnath run press.zorve c [-f] [-o OUT] IN     compress
+#   quilnath run press.zorve d [-f] [-o OUT] IN     decompress
+#   -  as IN means stdin; - as OUT means stdout.
+# Default output: IN + ".zpv" when compressing, IN with a trailing
+# ".zpv" stripped (or IN + ".out") when decompressing.
+# Refuses to overwrite an existing output unless -f is given.
+#
+# Format ZPV1 (see README.md): 4-byte magic, 8-byte little-endian
+# original length, 4-byte little-endian CRC32 of the original data,
+# then chunks: token < 128 = literal (token+1 bytes follow),
+# token >= 128 = run of (token-127) copies of the following byte.
+
+def byte_at(data, i) = pick(i >= 0 & i < length(data), fn() => data[i], fn() => -1)()
+
+def run_length(data, i) =
+    let step = fn(state, j) => pick(state[1], state, pick(byte_at(data, j) == byte_at(data, i), (state[0] + 1, false), (state[0], true)))
+    in fold(step, (0, false), range(i, length(data)))[0]
+
+def literal_length(data, i) =
+    let step = fn(state, j) =>
+        pick(state[3], state,
+          pick(byte_at(data, j) == state[1],
+            pick(state[2] + 1 >= 3, (max(0, state[0] - 2), state[1], state[2] + 1, true), (state[0] + 1, state[1], state[2] + 1, false)),
+            (state[0] + 1, byte_at(data, j), 1, false)))
+    in fold(step, (0, -1, 0, false), range(i, pick(length(data) - i > 128, i + 128, length(data))))[0]
+
+def take_bytes(data, start, count) = drop(start, take(start + count, data))
+
+def repeat_byte(b, count) = fold(fn(acc, _i) => append(acc, b), [], range(count))
+
+def encode_body(data) =
+    let step = fn(state, idx) =>
+        pick(state[2] != "" | idx < state[0], state,
+          let run = run_length(data, state[0])
+          in pick(run >= 3,
+            let n = pick(run > 128, 128, run) in (state[0] + n, concat(state[1], [127 + n, byte_at(data, state[0])]), ""),
+            let lit = literal_length(data, state[0]) in (state[0] + lit, concat(state[1], concat([lit - 1], take_bytes(data, state[0], lit))), "")))
+    in fold(step, (0, [], ""), range(length(data)))[1]
+
+def crc32(data) =
+    let step = fn(crc, b) =>
+        let crc0 = xor(crc, b)
+        in fold(fn(c, _i) => pick(c % 2 == 1, xor(shr(c, 1), 3858743872), shr(c, 1)), crc0, range(8)) % 4294967296
+    in xor(fold(step, 4294967295, data), 4294967295)
+
+def u32_le(n) = [n % 256, shr(n, 8) % 256, shr(n, 16) % 256, shr(n, 24) % 256]
+def u64_le(n) = concat(u32_le(n % 4294967296), u32_le(shr(n, 32) % 4294967296))
+def from_u32_le(bytes, i) = byte_at(bytes, i) + shl(byte_at(bytes, i + 1), 8) + shl(byte_at(bytes, i + 2), 16) + shl(byte_at(bytes, i + 3), 24)
+def from_u64_le(bytes, i) = from_u32_le(bytes, i) + shl(from_u32_le(bytes, i + 4), 32)
+
+def compress_bytes(data) = concat(concat(concat(bytesOf("ZPV1"), u64_le(length(data))), u32_le(crc32(data))), encode_body(data))
+
+def decode_body(body) =
+    let step = fn(state, _idx) =>
+        pick(state[2] != "" | state[0] >= length(body), state,
+          let token = byte_at(body, state[0])
+          in pick(token < 128,
+            let lit = token + 1 in pick(state[0] + 1 + lit > length(body), (state[0], state[1], "truncated literal chunk"), (state[0] + 1 + lit, concat(state[1], take_bytes(body, state[0] + 1, lit)), "")),
+            pick(state[0] + 1 >= length(body), (state[0], state[1], "truncated run chunk"), (state[0] + 2, concat(state[1], repeat_byte(byte_at(body, state[0] + 1), token - 127)), ""))))
+    in fold(step, (0, [], ""), range(length(body)))
+
+def decompress_bytes(data) =
+    pick(length(data) < 16, (false, [], "file too short for ZPV1 header"),
+      pick(take(4, data) != bytesOf("ZPV1"), (false, [], "bad magic: not a ZPV1 file"),
+        let orig_len = from_u64_le(data, 4) in let crc = from_u32_le(data, 12)
+        in let decoded = decode_body(drop(16, data))
+           in pick(decoded[2] != "", (false, [], decoded[2]),
+             pick(length(decoded[1]) != orig_len, (false, [], "length mismatch: header says " + toString(orig_len) + ", decoded " + toString(length(decoded[1]))),
+               pick(crc32(decoded[1]) != crc, (false, [], "checksum mismatch: data is damaged"), (true, decoded[1], ""))))))
+
+# --- command line ----------------------------------------------------------
+# Parsed args record: {cmd, force, out, input, pendingOut, err}
+def parse_args(args) =
+    let step = fn(state, arg) =>
+        pick(state.err != "", state,
+          pick(state.pendingOut, {cmd: state.cmd, force: state.force, out: arg, input: state.input, pendingOut: false, err: ""},
+            pick(arg == "-f", {cmd: state.cmd, force: true, out: state.out, input: state.input, pendingOut: false, err: ""},
+              pick(arg == "-o", {cmd: state.cmd, force: state.force, out: state.out, input: state.input, pendingOut: true, err: ""},
+                pick(length(state.cmd) == 0, {cmd: arg, force: state.force, out: state.out, input: state.input, pendingOut: false, err: ""},
+                  pick(length(state.input) == 0, {cmd: state.cmd, force: state.force, out: state.out, input: arg, pendingOut: false, err: ""},
+                    {cmd: state.cmd, force: state.force, out: state.out, input: state.input, pendingOut: false, err: "unexpected argument: " + arg}))))))
+    in let done = fold(step, {cmd: "", force: false, out: "", input: "", pendingOut: false, err: ""}, args)
+       in pick(done.pendingOut, {cmd: done.cmd, force: done.force, out: done.out, input: done.input, pendingOut: false, err: "-o requires an output path"}, done)
+
+def default_output(cmd, input) =
+    pick(cmd == "c" | cmd == "compress", fn() => input + ".zpv",
+      fn() => pick(endsWith(input, ".zpv"), fn() => substring(input, 0, length(input) - 4), fn() => input + ".out")())()
+
+def read_input(path) =
+    pick(path == "-", (true, stdinBytes(), ""), readFileBytes(path))
+
+def write_output(path, bytes) =
+    pick(path == "-", fn() => (true, writeStdoutBytes(bytes), ""), fn() => writeFileBytes(path, bytes))()
+
+def fail(message) =
+    let _ = printErr("press: " + message) in exitWith(1)
+
+def do_compress(opts) =
+    let input = opts.input in let out = pick(length(opts.out) > 0, opts.out, default_output("c", input))
+    in let r = read_input(input)
+       in pick(r[0], fn() => pick(out != "-" & fileExists(out) & !opts.force, fn() => fail("output exists: " + out + " (use -f to overwrite)"),
+            fn() => let w = write_output(out, compress_bytes(r[1])) in pick(w[0], fn() => (), fn() => fail("cannot write " + out + ": " + w[2]))())(),
+         fn() => fail("cannot read " + input + ": " + r[2]))()
+
+def do_decompress(opts) =
+    let input = opts.input in let out = pick(length(opts.out) > 0, opts.out, default_output("d", input))
+    in let r = read_input(input)
+       in pick(r[0], fn() => let d = decompress_bytes(r[1])
+                            in pick(d[0], fn() => pick(out != "-" & fileExists(out) & !opts.force, fn() => fail("output exists: " + out + " (use -f to overwrite)"),
+                                  fn() => let w = write_output(out, d[1]) in pick(w[0], fn() => (), fn() => fail("cannot write " + out + ": " + w[2]))())(),
+                              fn() => fail("invalid ZPV1 data in " + input + ": " + d[2]))(),
+         fn() => fail("cannot read " + input + ": " + r[2]))()
+
+def main(args) =
+    let opts = parse_args(args)
+    in pick(opts.err != "", fn() => fail(opts.err),
+      fn() => pick(opts.cmd == "c" | opts.cmd == "compress", fn() => do_compress(opts),
+        fn() => pick(opts.cmd == "d" | opts.cmd == "decompress", fn() => do_decompress(opts),
+          fn() => fail("usage: press.zorve c|d [-f] [-o OUT] IN"))())())()
